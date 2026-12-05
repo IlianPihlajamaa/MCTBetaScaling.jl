@@ -7,6 +7,8 @@ makedocs(
     modules = [MCTBetaScaling],
     pages = [
         "Home" => "index.md",
+        "λ" => "lambda.md",
+        "Mixtures" => "sbr_constants_mixtures.md",
         "API" => "API.md",
     ]
 )

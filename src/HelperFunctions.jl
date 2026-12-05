@@ -54,30 +54,6 @@ function regula_falsi(x0, x1, f; accuracy=10^-10, max_iterations::Integer=10^4)
 end
 
 
-function bisection(xlo, xhi, f, accuracy=10^-10, max_iterations=10^4)
-    iterations = 0
-    if f(xlo) * f(xhi) > 0
-        @show "f(xlo): $(f(xlo)), f(xhi): $(f(xhi))"
-        error("f(xlo) and f(xhi) must have opposite signs.")
-    end
-
-    while iterations < max_iterations
-        xmid = (xlo + xhi) / 2
-        fmid = f(xmid)
-        if abs(fmid) < accuracy
-            return xmid
-        elseif f(xlo) * fmid < 0
-            xhi = xmid
-        else
-            xlo = xmid
-        end
-        iterations += 1
-    end
-    error("Bisection method did not converge within the maximum number of iterations.")
-end
-
-
-
 
 # Fast analytic quadratic root with Kahan's trick; return (ok, root)
 # Safe quadratic root for λ x^2 - 2 b x - a = 0.
@@ -118,60 +94,36 @@ end
     return true, (d_minus <= d_plus ? r_minus : r_plus)
 end
 
+# ---------------------------------------------------------------------------
+# Matrix fields (one M×M matrix per grid point) and matrix-free GMRES.
+# ---------------------------------------------------------------------------
 
-# Allocation-free regula falsi for λ x^2 - 2 b x - a = 0
-@inline function regula_falsi_illinois(λ::Float64, b::Float64, a::Float64,
-                                       xL::Float64, xR::Float64;
-                                       tol::Float64=1e-12, maxit::Int=100)
-    fL = λ*xL*xL - 2*b*xL - a
-    fR = λ*xR*xR - 2*b*xR - a
-    # expand softly if not bracketed
-    if fL*fR > 0.0
-        step = (xR - xL); step = (step == 0.0) ? (1.0 + abs(xL)) : step
-        @inbounds for _ in 1:20
-            if abs(fL) <= abs(fR)
-                xL -= step; fL = λ*xL*xL - 2*b*xL - a
-            else
-                xR += step; fR = λ*xR*xR - 2*b*xR - a
-            end
-            step *= 1.5
-            (fL*fR <= 0.0) && break
+# Apply f(y::Vector over k) -> (y′, y″) to every species entry of a matrix field.
+function _entrywise(f, k, Xs)
+    M  = size(Xs[1], 1)
+    D1 = [zeros(M, M) for _ in Xs]
+    D2 = [zeros(M, M) for _ in Xs]
+    for a in 1:M, b in 1:M
+        d1, d2 = f(k, [X[a, b] for X in Xs])
+        for i in eachindex(Xs)
+            D1[i][a, b] = d1[i]
+            D2[i][a, b] = d2[i]
         end
     end
-    # Illinois loop
-    last_moved_left = false
-    x = xL
-    @inbounds for _ in 1:maxit
-        # secant
-        x = xL - fL * (xR - xL) / (fR - fL)
-        fx = λ*x*x - 2*b*x - a
-        # converged?
-        if (abs(xR - xL) <= tol*(1.0 + abs(x))) || (fx == 0.0)
-            return x
-        end
-        # update bracket with Illinois scaling
-        if fL * fx < 0.0
-            xR = x; fR = fx
-            if last_moved_left
-                fL *= 0.5  # scale the stagnant endpoint
-            end
-            last_moved_left = false
-        else
-            xL = x; fL = fx
-            if !last_moved_left
-                fR *= 0.5
-            end
-            last_moved_left = true
-        end
-    end
-    return x  # best effort
+    return D1, D2
 end
 
+_sym(X) = (X + X') / 2
 
-# Physical-branch no-gradient root for λ g^2 - C1 g - C3 = 0
-@inline function root_no_nabla(C1::Float64, C3::Float64, λ::Float64)
-    t   = C1 / (2λ)
-    disc = t*t + C3/λ
-    disc = disc < 0.0 ? 0.0 : disc
-    return t - sqrt(disc)
+# Matrix-free operator for Krylov.gmres.
+struct _LinOp{T}
+    f::T
+    n::Int
 end
+Base.size(A::_LinOp) = (A.n, A.n)
+Base.size(A::_LinOp, i::Integer) = A.n
+Base.eltype(::_LinOp) = Float64
+LinearAlgebra.mul!(y::AbstractVector, A::_LinOp, x::AbstractVector) = (y .= A.f(x); y)
+
+_pack(X) = reduce(vcat, vec.(X))
+_unpack(v, M) = [reshape(v[(i-1)*M^2+1:i*M^2], M, M) for i in 1:length(v)÷M^2]
