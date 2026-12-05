@@ -49,38 +49,58 @@ function perron_pair(C::AbstractMatrix)
     return real(ER.values[iR]), ρR, ℓ
 end
 
+"C₀[X] = A Y₀[X] A of SPEC §3."
+sbr_C0(st::MixtureState, X) = [st.A[i] * Y * st.A[i] for (i, Y) in enumerate(sbr_Y0(st, X))]
+
 """
-    compute_lambda(kernel::BipolarMCTKernel, f) -> (λ, hR, hL, C1)
+    sbr_C0adj(st, B)
 
-[`compute_lambda`](@ref) for a [`BipolarMCTKernel`](@ref): same conventions and returns (normalised `f`, Götze normalisations, `hL = h₀ᴸ(k)/k^{d-1}`, `C1 = C⁽¹⁾` in the `f`-representation), built on the kernel's own weights.
-
-Both normalisations divide out of the ratio
-
-    λ = Σ_i ĥ_i (1-f_i)² m_i[S∘h] / Σ_i ĥ_i h_i²/(1-f_i),   h = ρR/S,  ĥ = S∘ℓ ,
-
-with `ρR`, `ℓ` the Perron vectors of [`stability_matrix`](@ref) and `m` the [`memory_functional`](@ref).
+Exact adjoint of [`sbr_C0`](@ref) for `⟨X, Y⟩ = Δk Σ Tr[XᵀY]` (SPEC §3).
 """
-function compute_lambda(K::BipolarMCTKernel, f::AbstractVector)
-    Nk = K.Nk
-    @assert length(f) == Nk "length(f) must match the kernel grid (kernel.Nk = $Nk)."
-    d, k, S, Δk = K.d, K.k_array, K.Sk, K.Δk
-    fc = collect(float.(f))
-    om = @. 1 - fc
-    @assert all(x -> x > 0, om) "f_c(k) must be < 1 on the whole grid."
+function sbr_C0adj(st::MixtureState, B)
+    Nk = length(st.k)
+    Bt = [st.Nm .* (st.A[i] * B[i] * st.A[i]) for i in 1:Nk]
+    out = Vector{Matrix{Float64}}(undef, Nk)
+    Threads.@threads for j in 1:Nk
+        T1, T2, T3, T4 = zero(st.Nm), zero(st.Nm), zero(st.Nm), zero(st.Nm)
+        for i in 1:Nk
+            LQ, LP, LF = st.sK0[i, j]
+            T1 .+= LQ .* Bt[i]
+            T2 .+= Bt[i] .* LP
+            T3 .+= Bt[i] .* LP'
+            T4 .+= Bt[i] .* LF
+        end
+        c = st.c[j]
+        out[j] = T1 .+ T2 * c .+ c * T3 .+ c * T4 * c
+    end
+    return out
+end
 
-    C0 = stability_matrix(K, S .* fc)
-    _, ρR, ℓ = perron_pair(C0)
-    C1 = Diagonal(1 ./ S) * C0 * Diagonal(S)
+# Dominant eigenpair by power iteration, from X0.
+function _dominant(op, X0; tol=1e-12, maxiter=100_000)
+    nrm(X) = sqrt(sum(sum(abs2, Xi) for Xi in X))
+    X = X0 ./ nrm(X0)
+    for _ in 1:maxiter
+        Y = op(X)
+        E = sum(dot(X[i], Y[i]) for i in eachindex(X))
+        Y = Y ./ nrm(Y)
+        δ = nrm(Y .- X)
+        X = Y
+        δ < tol && return E, X
+    end
+    error("power iteration did not converge in $maxiter steps.")
+end
 
-    hR = ρR ./ S                             # right eigenvector of C1
-    hL = @. S * ℓ / k^(d - 1)                # (left eigenvector of C1)/k^{d-1}
-    w  = @. Δk * k^(d - 1)
-    Σ1 = sum(@. w * hL * hR)
-    Σ2 = sum(@. w * hL * hR^2 / om)
-    hR .*= Σ1 / Σ2
-    hL .*= Σ2 / Σ1^2
+"""
+    critical_eigenvectors(st; tol=1e-12) -> (; E0, E0adj, H, Ĥ)
 
-    mh = memory_functional(K, S .* hR)      # Σ_{k,p} A[q,k,p] hR_k hR_p
-    λ  = sum(@. w * hL * om^2 * mh)
-    return (λ, hR, hL, C1)
+Dominant right eigenvector `H` of [`sbr_C0`](@ref) and `Ĥ` of [`sbr_C0adj`](@ref) by power
+iteration, Kob–Nauroth normalised (SPEC §4): `⟨Ĥ, H⟩ = 1`, `⟨Ĥ, H A⁻¹ H⟩ = 1`.
+"""
+function critical_eigenvectors(st::MixtureState; tol=1e-12)
+    E0, H     = _dominant(X -> sbr_C0(st, X), st.F; tol)
+    E0adj, Ĥ  = _dominant(B -> sbr_C0adj(st, B), st.F; tol)
+    s1 = _ip(st, Ĥ, H)
+    s2 = _ip(st, Ĥ, [H[i] * st.Ainv[i] * H[i] for i in eachindex(H)])
+    return (; E0, E0adj, H=(s1 / s2) .* H, Ĥ=(s2 / s1^2) .* Ĥ)
 end

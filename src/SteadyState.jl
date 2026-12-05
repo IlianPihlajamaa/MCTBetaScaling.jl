@@ -1,6 +1,25 @@
 using LinearAlgebra
 
 """
+    steady_state_map(kernel::BipolarMCTKernel, F) -> S m(F)/(1 + m(F))
+
+The plateau map whose fixed point is the non-ergodicity parameter `F∞`, i.e. what
+`solve_steady_state` iterates, `F = (K + γ)⁻¹ K S`.
+"""
+function steady_state_map(K::BipolarMCTKernel, F::AbstractVector)
+    m = memory_functional(K, F)
+    return @. K.Sk * m / (1 + m)
+end
+
+"""
+    sbr_plateau_map(st) -> S - (S⁻¹ + 𝓕[F, F])⁻¹
+
+The long-time MCT map of SPEC §3 at the stored `F`; `F` is its fixed point (test T2).
+"""
+sbr_plateau_map(st::MixtureState) =
+    [st.S[i] - inv(inv(st.S[i]) + Y) for (i, Y) in enumerate(sbr_functional(st, st.F))]
+
+"""
     steady_state(kernel::BipolarMCTKernel; F0=kernel.Sk, tol=1e-13, newton_switch=1e-6,
                  maxiter=10^6, liquid_tol=1e-10, verbose=false) -> F∞
 

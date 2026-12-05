@@ -22,25 +22,26 @@ using LinearAlgebra
     C, C0 = compute_C(kernel, fk, dcdn, hL)
     @test compute_C(kernel, fk, dcdn)[1] ≈ C
 
-    # --- C⁽⁰⁾ is (1-f_c)² n ∂𝓕[f_c]/∂n at fixed normalized f_c --------------------
-    # Rebuild the kernel at η ± δ and difference the memory functional directly; this
-    # pins the Ornstein–Zernike dS/dn, the cross vertex and the leg term at once.
-    function memory(η′)
+    # --- C⁽⁰⁾ is (n/S) ∂Φ/∂n of the long-time map Φ = S𝓕/(1+𝓕) at fixed F_c ----------
+    # Rebuild the kernel at η ± δ and difference the map directly; this pins the
+    # Ornstein–Zernike dS/dn and the cross vertex at once.
+    F = fk .* Sₖ
+    function Φ(η′)
         S′ = S_PY.(k_array, η′)
         kk = ModeCouplingTheory.dDimModeCouplingKernel(η′*6/π, kBT, m, k_array, S′, 3)
-        F = fk .* S′
         out = zeros(Nk)
         for q in 1:Nk, j in 1:Nk, l in abs(q-j)+1 : min(Nk, q+j-1)
             out[q] += kk.prefactor * kk.J[q, j, l] * kk.V[q, j, l] * F[j] * F[l]
         end
-        return out .* S′ ./ (kBT/m .* k_array.^2)
+        𝓕 = out .* S′ ./ (kBT/m .* k_array.^2)
+        return S′ .* 𝓕 ./ (1 .+ 𝓕)
     end
     δ = 1e-5
-    n_dFdn = η .* (memory(η + δ) .- memory(η - δ)) ./ (2δ)        # n ∂/∂n = η ∂/∂η
-    @test maximum(abs, C0 .- (1 .- fk).^2 .* n_dFdn) < 1e-6 * maximum(abs, C0)
+    n_dΦdn = η .* (Φ(η + δ) .- Φ(η - δ)) ./ (2δ)                # n ∂/∂n = η ∂/∂η
+    @test maximum(abs, C0 .- n_dΦdn ./ Sₖ) < 1e-6 * maximum(abs, C0)
 
     # --- literature -------------------------------------------------------------
-    @test C ≈ 1.5520870844912167 rtol=1e-6    # regression pin, Nk=100, kmax=40
+    @test C ≈ 1.5479896757178273 rtol=1e-6    # regression pin, Nk=100, kmax=40
     # σ = C ε with C ≈ 1.54 for PY hard spheres (Franosch et al. 1997, λ = 0.735
     # there vs 0.722 here, which is a different discretization of the vertex).
     @test isapprox(C, 1.54, rtol=0.02)
