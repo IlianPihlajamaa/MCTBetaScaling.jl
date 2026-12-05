@@ -8,6 +8,7 @@ makedocs(
     pages = [
         "index.md",
         "lambda.md",
+        "sbr_constants_mixtures.md",
         "API.md"
     ]
 )

@@ -94,3 +94,36 @@ end
     return true, (d_minus <= d_plus ? r_minus : r_plus)
 end
 
+# ---------------------------------------------------------------------------
+# Matrix fields (one M×M matrix per grid point) and matrix-free GMRES.
+# ---------------------------------------------------------------------------
+
+# Apply f(y::Vector over k) -> (y′, y″) to every species entry of a matrix field.
+function _entrywise(f, k, Xs)
+    M  = size(Xs[1], 1)
+    D1 = [zeros(M, M) for _ in Xs]
+    D2 = [zeros(M, M) for _ in Xs]
+    for a in 1:M, b in 1:M
+        d1, d2 = f(k, [X[a, b] for X in Xs])
+        for i in eachindex(Xs)
+            D1[i][a, b] = d1[i]
+            D2[i][a, b] = d2[i]
+        end
+    end
+    return D1, D2
+end
+
+_sym(X) = (X + X') / 2
+
+# Matrix-free operator for Krylov.gmres.
+struct _LinOp{T}
+    f::T
+    n::Int
+end
+Base.size(A::_LinOp) = (A.n, A.n)
+Base.size(A::_LinOp, i::Integer) = A.n
+Base.eltype(::_LinOp) = Float64
+LinearAlgebra.mul!(y::AbstractVector, A::_LinOp, x::AbstractVector) = (y .= A.f(x); y)
+
+_pack(X) = reduce(vcat, vec.(X))
+_unpack(v, M) = [reshape(v[(i-1)*M^2+1:i*M^2], M, M) for i in 1:length(v)÷M^2]

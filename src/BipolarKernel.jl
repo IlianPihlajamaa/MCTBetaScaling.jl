@@ -199,17 +199,6 @@ function memory_functional!(out::AbstractVector, K::BipolarMCTKernel{T}, F::Abst
     return out
 end
 
-"""
-    steady_state_map(kernel::BipolarMCTKernel, F) -> S m(F)/(1 + m(F))
-
-The plateau map whose fixed point is the non-ergodicity parameter `F∞`, i.e. what
-`solve_steady_state` iterates, `F = (K + γ)⁻¹ K S`.
-"""
-function steady_state_map(K::BipolarMCTKernel, F::AbstractVector)
-    m = memory_functional(K, F)
-    return @. K.Sk * m / (1 + m)
-end
-
 function evaluate_kernel!(out::Diagonal, K::BipolarMCTKernel, F::AbstractVector, t)
     memory_functional!(out.diag, K, F)
     @. out.diag *= K.kBT * K.k_array^2 / (K.m * K.Sk)        # K = γ m
@@ -220,3 +209,159 @@ function evaluate_kernel(K::BipolarMCTKernel, F::AbstractVector, t)
     out = Diagonal(similar(F, promote_type(eltype(K.Sk), eltype(F))))
     return evaluate_kernel!(out, K, F, t)
 end
+
+# ---------------------------------------------------------------------------
+# M-component (polydisperse) kernel: statics, plateau and the bipolar l-sums.
+# Formulas from sbr_constants_handoff/docs/SPEC.md, cited as §n; d = 3.
+#
+# Every operator of §3–§6 has the form
+#
+#   Y[X]_i = N ∘ Σ_j Σ_l (w_ijl/k_i⁴) asm( g(k_i, p_j, ℓ_l) .* blocks(ℓ_l), J(X_j) ),
+#
+# linear in the ℓ-leg blocks {Q_l = c_l L_l c_l, P_l = c_l L_l, F_l = L_l} (L = F^c, or H
+# for 𝓕[H,H]) and in the p-leg matrices J(X_j) (X_j c_j, c_j X_j, ...). So the l-sums
+# Σ_l (w/k⁴) g_m block_m(l) are taken once per (i, j) (`_lsums`, O(N³M²)), and each
+# application only Hadamard-multiplies them with J(X_j) (`_apply`, O(N²M²)).
+# `_integrand` evaluates the same `coef`/`asm` at a single triangle, for the tests (T7).
+# Y₀ and Y₀⁽¹⁾ live here; the q-expansion operators y₁, y₁⁽¹⁾, 𝒴₂ in Gamma.jl.
+# ---------------------------------------------------------------------------
+
+# Triangle invariants, §2.
+@inline function _invariants(k, p, ℓ)
+    Ka = (k^2 - p^2 + ℓ^2) / 2
+    Kp = (k^2 + p^2 - ℓ^2) / 2
+    Pa = (k^2 - p^2 - ℓ^2) / 2
+    G  = -(ℓ^2 * Kp + p^2 * Ka) / p
+    return Ka, Kp, Pa, G
+end
+
+# Scalar coefficient of each ℓ-block, per operator.
+function _cK0(k, p, ℓ)                                   # §3, blocks (Q, P, F)
+    Ka, Kp = _invariants(k, p, ℓ)
+    return (Ka^2, Ka * Kp, Kp^2)
+end
+_cK01(k, p, ℓ) = (_invariants(k, p, ℓ)[2] / (k * p)) .* _cK0(k, p, ℓ)   # §3, w → w cosθ
+
+# p-leg matrices J(X_j) and the assembly asm(L, J), L the (weighted) ℓ-blocks.
+_jK0(X, c, c1, Lc) = (X, X * c, c * X, c * X * c)
+_aK0(L, J) = L[1] .* J[1] .+ L[2] .* J[2] .+ L[2]' .* J[3] .+ L[3] .* J[4]
+
+const _OP_Y0  = (coef=_cK0,  kinds=(:Q, :P, :F), jdata=_jK0, asm=_aK0)
+const _OP_Y01 = (coef=_cK01, kinds=(:Q, :P, :F), jdata=_jK0, asm=_aK0)
+
+_block(kind, cl, Ll) = kind === :Q ? cl * Ll * cl : kind === :P ? cl * Ll : Ll
+
+"""
+    _integrand(op, k, p, ℓ, cl, Ll, X, cp, c1p, Lcp)
+
+The braces `{…}` of operator `op` at one triangle `(k, p, ℓ)`, without `N∘` and `w/k⁴`:
+`cl, Ll` on the ℓ-leg, `X, c(p), c′(p), ∇²c(p)` on the p-leg.
+"""
+function _integrand(op, k, p, ℓ, cl, Ll, X, cp, c1p, Lcp)
+    g = op.coef(k, p, ℓ)
+    return op.asm(ntuple(m -> g[m] .* _block(op.kinds[m], cl, Ll), length(g)),
+                  op.jdata(X, cp, c1p, Lcp))
+end
+
+# (i, j) ↦ Σ_l (w_ijl/k_i⁴) g_m(k_i, p_j, ℓ_l) block_m(ℓ_l), for every block m of `op`.
+function _lsums(k, op, c, L)
+    Nk, M, Δk = length(k), size(L[1], 1), k[2] - k[1]
+    blocks = map(kd -> [_block(kd, c[l], L[l]) for l in 1:Nk], op.kinds)
+    nb  = length(op.kinds)
+    out = Matrix{NTuple{nb,Matrix{Float64}}}(undef, Nk, Nk)
+    Threads.@threads for i in 1:Nk
+        for j in 1:Nk
+            acc = ntuple(_ -> zeros(M, M), nb)
+            lo, hi = triangle_bounds(i, j, Nk)
+            for l in lo:hi
+                w = Δk^2 * k[j] * k[l] / (4π^2 * k[i]^5)      # w_ijl / k_i⁴, §2
+                g = op.coef(k[i], k[j], k[l])
+                for m in 1:nb
+                    axpy!(w * g[m], blocks[m][l], acc[m])
+                end
+            end
+            out[i, j] = acc
+        end
+    end
+    return out
+end
+
+function _apply(st, op, sums, X)
+    Nk = length(st.k)
+    J  = [op.jdata(X[j], st.c[j], st.c1[j], st.Lc[j]) for j in 1:Nk]
+    Y  = Vector{Matrix{Float64}}(undef, Nk)
+    Threads.@threads for i in 1:Nk
+        acc = zero(st.Nm)
+        for j in 1:Nk
+            acc .+= op.asm(sums[i, j], J[j])
+        end
+        Y[i] = st.Nm .* acc
+    end
+    return Y
+end
+
+"""
+    MixtureState(k, x, n, S, F; dc=nothing, Aderiv=:fd4)
+
+Critical-point statics of an `M`-species mixture, as SPEC §1–2 needs them: number fractions
+`x`, total density `n`, and on the midpoint grid `k` (`k₁ = Δk/2`) the Kob–Nauroth partial
+structure factors `S` (`S → diag(x)` at large `k`) and the critical plateau `F = F^c`, both
+vectors of symmetric `M×M` matrices. `F` must be the plateau of the same discrete functional
+(T2, [`sbr_plateau_map`](@ref)), e.g. `get_F` of `solve_steady_state` with a
+`MultiComponentModeCouplingKernel` on the same grid.
+
+`c` follows from Ornstein–Zernike. `dc = (c′, c″)` (vectors of matrices) defaults to a
+quintic spline through each entry of `c` ([`dcf_derivatives`](@ref)); pass the analytic
+closure when there is one. `A′, ∇²A` come from [`even_derivatives`](@ref) with `scheme = Aderiv`.
+"""
+struct MixtureState
+    k::Vector{Float64}
+    Δk::Float64
+    x::Vector{Float64}
+    n::Float64
+    Nm::Matrix{Float64}                         # N_αβ = n/(x_α x_β)
+    S::Vector{Matrix{Float64}}
+    c::Vector{Matrix{Float64}}
+    c1::Vector{Matrix{Float64}}                 # c′
+    Lc::Vector{Matrix{Float64}}                 # ∇²c
+    F::Vector{Matrix{Float64}}
+    A::Vector{Matrix{Float64}}                  # S - F
+    Ainv::Vector{Matrix{Float64}}
+    A1::Vector{Matrix{Float64}}                 # A′
+    LA::Vector{Matrix{Float64}}                 # ∇²A
+    sK0::Matrix{NTuple{3,Matrix{Float64}}}      # l-sums of Y₀
+    sK01::Matrix{NTuple{3,Matrix{Float64}}}     # l-sums of Y₀⁽¹⁾
+end
+
+function MixtureState(k, x, n, S, F; dc=nothing, Aderiv::Symbol=:fd4)
+    k  = collect(Float64, k)
+    Nk = length(k)
+    Δk = k[2] - k[1]
+    @assert k[1] ≈ Δk / 2 && all(diff(k) .≈ Δk) "k must be the midpoint grid k_i = (i - ½)Δk."
+    x = collect(Float64, x)
+    M = length(x)
+    @assert sum(x) ≈ 1 "the number fractions x must sum to 1."
+    @assert length(S) == Nk && length(F) == Nk "S and F need one matrix per grid point."
+    @assert all(s -> size(s) == (M, M), S) && all(f -> size(f) == (M, M), F) "S and F must be $M×$M."
+    S = [_sym(Matrix{Float64}(s)) for s in S]
+    F = [_sym(Matrix{Float64}(f)) for f in F]
+    c = [_sym((Diagonal(1 ./ x) - inv(s)) / n) for s in S]          # §1, Ornstein–Zernike
+    c1, c2 = dc === nothing ? _entrywise(dcf_derivatives, k, c) :
+             ([Matrix{Float64}(a) for a in dc[1]], [Matrix{Float64}(a) for a in dc[2]])
+    Lc = [c2[i] .+ 2 .* c1[i] ./ k[i] for i in 1:Nk]
+    A  = S .- F
+    A1, A2 = _entrywise((k, y) -> even_derivatives(k, y; scheme=Aderiv), k, A)
+    LA = [A2[i] .+ 2 .* A1[i] ./ k[i] for i in 1:Nk]
+    return MixtureState(k, Δk, x, float(n), n ./ (x * x'), S, c, c1, Lc, F, A, inv.(A), A1, LA,
+                        _lsums(k, _OP_Y0, c, F), _lsums(k, _OP_Y01, c, F))
+end
+
+# ⟨X, Y⟩ = Δk Σ_i Tr[X_iᵀ Y_i], §1.
+_ip(st, X, Y) = st.Δk * sum(dot(X[i], Y[i]) for i in eachindex(X))
+
+"Y₀[X] of SPEC §3."
+sbr_Y0(st::MixtureState, X) = _apply(st, _OP_Y0, st.sK0, X)
+"Y₀⁽¹⁾[X] of SPEC §3 (weights `w cosθ`)."
+sbr_Y01(st::MixtureState, X) = _apply(st, _OP_Y01, st.sK01, X)
+"𝓕[L, L] of SPEC §5 (= ½Y₀[L] with `L` on both legs; `L = F` gives the MCT functional, §3)."
+sbr_functional(st::MixtureState, L) = _apply(st, _OP_Y0, _lsums(st.k, _OP_Y0, st.c, L), L) ./ 2

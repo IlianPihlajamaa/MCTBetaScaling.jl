@@ -156,15 +156,15 @@ using LinearAlgebra, ForwardDiff, Random
     @test G.E0 ≈ E0
     @test G.Γ ≈ G.Γ_A + G.Γ_V
     @test sum(G.profile) ≈ G.Γ
-    @test G.Γ ≈ 0.0962333 rtol = 1e-5                        # regression pin, Nk=100, kmax=40
+    @test G.Γ ≈ 0.0962260 rtol = 1e-5                        # regression pin, Nk=100, kmax=40
     @test compute_gamma(kd, f; dc).Γ ≈ G.Γ rtol = 1e-12      # via the MCT.jl kernel
     @test compute_gamma(K, f).Γ ≈ G.Γ rtol = 1e-4            # spline c′, c″
 
-    # T8: the structure-factor part is diagonal, Γ_A = -E0 ⟨ℓ ρR Δ_d ln A⟩/(4d ⟨ℓ ρR⟩)
+    # T8: the structure-factor part is diagonal, Γ_A = -⟨ℓ ρR Δ_d ln A⟩/(4d ⟨ℓ ρR⟩) (SPEC §6: A⁻¹ρR A⁻¹, no E0)
     A_ = K.Sk .- F
     A1, A2 = MB.even_derivatives(k, A_)
     ΔlnA = @. A2 / A_ - (A1 / A_)^2 + 2A1 / (k * A_)
-    @test G.Γ_A ≈ -G.E0 * sum(G.ℓ .* G.ρR .* ΔlnA) / (12 * sum(G.ℓ .* G.ρR)) rtol = 1e-10
+    @test G.Γ_A ≈ -sum(G.ℓ .* G.ρR .* ΔlnA) / (12 * sum(G.ℓ .* G.ρR)) rtol = 1e-10
 
     # --- the ε → 0 limit and the literature -------------------------------------------
     rows = glass_sweep(system, φc, [1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6])
@@ -176,6 +176,21 @@ using LinearAlgebra, ForwardDiff, Random
     # ~35% larger than the 0.0708/0.072 quoted as "Γ" in the literature.
     @test sm.ξ0sq ≈ 0.072 rtol = 0.1
     @test !isapprox(sm.Γc, 0.072, rtol=0.2)
+
+    # C and λ against the measured eigenvalue slope: 1 - E0 = 2g(1-λ)√ε with
+    # g² = C/(1-λ), so 2g(1-λ) = 2√(C(1-λ)). Ties compute_C, compute_lambda and the
+    # h₀ᴸ, h₀ᴿ normalisations (shared by compute_mu) to an independent number.
+    εC = [r.ε for r in rows]
+    Cs = map(εC) do ε
+        φ  = φc * (1 + ε)
+        Kε, _ = system(φ)
+        fε = steady_state(Kε) ./ Kε.Sk
+        kd = ModeCouplingTheory.dDimModeCouplingKernel(Kε.ρ, 1.0, 1.0, k, Kε.Sk, 3)
+        dcdn = (c_PY.(k, φ + 1e-6) .- c_PY.(k, φ - 1e-6)) ./ 2e-6 .* (π / 6)
+        compute_C(kd, fε, dcdn)[1]
+    end
+    Cc = ([ones(length(εC)) sqrt.(εC) εC εC .^ 1.5] \ Cs)[1]
+    @test 2sqrt(Cc * (1 - sm.λc)) ≈ sm.two_g_one_minus_λ rtol = 2e-4
 
     # --- numerical PY for hard hyperspheres --------------------------------------------
     cn, c1n, c2n = dcf_PY_numeric(3, 0.5, k; M=200)

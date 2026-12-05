@@ -14,14 +14,18 @@ Compute the constant of the separation parameter `σ = C ε`, `ε = (n - n_c)/n_
 
 # Method
 
-`C⁽⁰⁾` is the density derivative of the memory functional at fixed *normalized* `f_c`, the variable in which [`compute_lambda`](@ref) linearizes the plateau equation:
+As `σ` of [`compute_sigma_mixture`](@ref) (SPEC §7, here analytic in `n` instead of a finite step):
+`C⁽⁰⁾` is the density derivative of the long-time map `Φ(F) = S - (S⁻¹ + 𝓕[F,F]/S)⁻¹ = S 𝓕/(1 + 𝓕)`
+at fixed *unnormalized* `F_c`, divided by `S` to pair with `hL`:
 
-    C⁽⁰⁾(k) = (1-f_c(k))² n_c ∂𝓕_k[f_c]/∂n
-            = (1-f_c(k))² [ (1 + (n_c/S(k)) dS(k)/dn) m_c(k)
-                            + n_c S(k) ∫dp/(2π)ᵈ ṽᶜ_k(p,k-p) δṽ_k(p,k-p) F_c(p) F_c(|k-p|)
-                            + n_c S(k) ∫dp/(2π)ᵈ ṽᶜ_k(p,k-p)² (n_c/S(p)) dS(p)/dn F_c(p) F_c(|k-p|) ] ,
+    C⁽⁰⁾(k) = (n_c/S(k)) ∂Φ_k/∂n |_{F_c}
+            = (n_c/S(k)) dS(k)/dn · f_c(k)(2 - f_c(k))
+              + (1-f_c(k))² [ m_c(k) + n_c S(k) ∫dp/(2π)ᵈ ṽᶜ_k(p,k-p) δṽ_k(p,k-p) F_c(p) F_c(|k-p|) ] ,
 
     δṽ_k(p,p') = k⁻¹ k̂·( p n_c dc(p)/dn + p′ n_c dc(p′)/dn ) .
+
+The derivative at fixed normalized `f_c` differs from it by `(1 - C⁽¹⁾) f_c (n/S) dS/dn`, whose
+projection is `(1 - E0)⟨hL, f_c (n/S) dS/dn⟩`: the two give the same `C` at the critical point.
 
 # Returns
 
@@ -34,8 +38,7 @@ function compute_C(kernel::dDimModeCouplingKernel, f::AbstractVector, dcdn::Abst
     return compute_C(kernel, f, dcdn, hL)
 end
 
-function compute_C(kernel::dDimModeCouplingKernel, f::AbstractVector, dcdn::AbstractVector,
-                   hL::AbstractVector)
+function compute_C(kernel::dDimModeCouplingKernel, f::AbstractVector, dcdn::AbstractVector, hL::AbstractVector)
     Nk = kernel.Nk
     @assert length(f) == Nk && length(dcdn) == Nk && length(hL) == Nk "f, dcdn and hL must live on the kernel grid (kernel.Nk = $Nk)."
 
@@ -54,14 +57,12 @@ function compute_C(kernel::dDimModeCouplingKernel, f::AbstractVector, dcdn::Abst
     Cn   = @. n * dcdn                      # n_c dc/dn
     dlnS = @. n * Sk * (C + Cn)             # (n_c/S) dS/dn, Ornstein–Zernike
 
-    # The vertex is symmetric in k ↔ p, so the two legs' dlnS contribute equally.
     C0 = zeros(Float64, Nk)
     @inbounds for iq in 1:Nk
         q  = k_array[iq]
         γq = D₀ * q^2 / Sk[iq]
         sm = 0.0                            # Σ J v²        S f S f
         sx = 0.0                            # Σ J v vₙ      S f S f
-        sl = 0.0                            # Σ J v² dlnS_k S f S f
         for ik in 1:Nk
             k = k_array[ik]
             for ip in abs(iq - ik) + 1 : min(Nk, ik + iq - 1)
@@ -73,14 +74,25 @@ function compute_C(kernel::dDimModeCouplingKernel, f::AbstractVector, dcdn::Abst
                 w  = kernel.J[iq, ik, ip] * Sk[ik] * fc[ik] * Sk[ip] * fc[ip]
                 sm += w * v^2
                 sx += w * v * vn
-                sl += w * v^2 * dlnS[ik]
             end
         end
         m_c = kernel.prefactor * sm / γq
-        C0[iq] = om[iq]^2 * ((1 + dlnS[iq]) * m_c + 2 * kernel.prefactor * (sx + sl) / γq)
+        C0[iq] = dlnS[iq] * fc[iq] * (1 + om[iq]) + om[iq]^2 * (m_c + 2 * kernel.prefactor * sx / γq)
     end
 
     # ∫dk/s_d (h₀ᴸ/k^{d-1}) g(k) → Σ_k Δk k^{d-1} hL_k g_k, as in compute_lambda.
     w = @. Δk * k_array^(d - 1)
     return (sum(@. w * hL * C0), C0)
+end
+
+"""
+    compute_sigma_mixture(st, Ĥ, n_new, S_new) -> σ
+
+Separation parameter of SPEC §7 (optional part): one plateau-map step at density `n_new`
+with statics `S_new` on the grid of `st`, `F^c` held fixed, projected on `Ĥ` (from
+[`compute_sbr_constants`](@ref)). Hard spheres: `n_new = n_c(1 + ε)` gives `σ ≈ Cε`.
+"""
+function compute_sigma_mixture(st::MixtureState, Ĥ, n_new, S_new)
+    stn = MixtureState(st.k, st.x, n_new, S_new, st.F; dc=(st.c1, st.c1))   # dc unused here
+    return _ip(st, Ĥ, sbr_plateau_map(stn) .- st.F)
 end

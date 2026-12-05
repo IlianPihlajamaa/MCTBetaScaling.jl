@@ -1,5 +1,6 @@
 using LinearAlgebra
 using ModeCouplingTheory
+import Krylov
 import ModeCouplingTheory: dDimModeCouplingKernel
 
 # ---------------------------------------------------------------------------
@@ -202,11 +203,15 @@ The operator is the symmetric parametrisation of the IMCT stability ("mass") ope
 (see the comment block in src/Gamma.jl); `Γ` follows by first-order perturbation theory
 on the grid,
 
-    Γ = -ℓᵀ C⁽²⁾ ρR / ℓᵀ ρR ,   C⁽²⁾ = C2A + C2V ([`gamma_matrices`](@ref)),
+    Γ = -ℓᵀ C⁽²⁾ ρR ,   C⁽²⁾ = C2A + C2V ([`gamma_matrices`](@ref)),
 
-with `ρR`, `ℓ` the right and left Perron vectors of `C0`. The ratio fixes the first
-Götze normalisation and does not depend on the second one, so no normalisation enters.
-`C_q = C_{-q}` leaves no `O(q)` term, and the `l = 2` mixing enters only at `O(q⁴)`.
+with `ρR`, `ℓ` the right and left Perron vectors of `C0`, scaled to `ℓᵀρR = 1`; the
+second Götze normalisation does not enter. As in [`compute_sbr_constants`](@ref)
+(SPEC §6, `Γ_dir` at `M = 1`), the structure-factor part takes `A⁻¹ρR A⁻¹` where
+`C2A ρR` has `Y₀[ρR] = E0 A⁻¹ρR A⁻¹`, so `Γ_A = -ℓᵀ(Λ/A²)ρR`, without the factor `E0`
+(the two agree at the critical point, `E0 = 1`).
+`C_q = C_{-q}` leaves no `O(q)` term, and the `l = 2` mixing enters only at `O(q⁴)`;
+for mixtures that `O(q)` term gives `Γ_mix`.
 
 At the plateau `1 - E0 = 2g(1-λ)√ε`, so the correlation length of the plateau
 fluctuations is `ξ² = Γ/(1 - E0)`, i.e. `ξ = ξ₀ ε^{-1/4}` with `ξ₀ = √(Γ/(2g(1-λ)))`;
@@ -216,7 +221,7 @@ see [`glass_sweep`](@ref).
 
 `Γ` and its structure-factor (`Γ_A`, from `Λ`) and vertex (`Γ_V`) parts, the top
 eigenvalue `E0` of `C0`, the per-`k` contributions `profile` (`sum(profile) = Γ`) and
-the Perron vectors `ρR`, `ℓ` (unit sum). In `d = 2` the integrand of `Γ` behaves like
+the Perron vectors `ρR` (unit sum) and `ℓ` (`ℓᵀρR = 1`). In `d = 2` the integrand of `Γ` behaves like
 `1/k` as `k → 0`, so there `Γ` depends logarithmically on the grid cutoff `k₁ = Δk/2`.
 """
 function compute_gamma(K::BipolarMCTKernel, f::AbstractVector;
@@ -225,17 +230,100 @@ function compute_gamma(K::BipolarMCTKernel, f::AbstractVector;
     @assert all(x -> x < 1, f) "f(k) must be < 1 on the whole grid."
     M = gamma_matrices(K, K.Sk .* f, dc; Aderiv)
     E0, ρR, ℓ = perron_pair(M.C0)
-    den = dot(ℓ, ρR)
-    vA  = M.C2A * ρR
-    vV  = M.C2V * ρR
-    Γ_A = -dot(ℓ, vA) / den
-    Γ_V = -dot(ℓ, vV) / den
-    profile = @. -ℓ * (vA + vV) / den
-    return (; Γ=Γ_A + Γ_V, Γ_A, Γ_V, E0, profile, ρR, ℓ)
+    ℓ  = ℓ ./ dot(ℓ, ρR)                     # ⟨ℓ, ρR⟩ = 1, as ⟨Ĥ, H⟩ = 1 in compute_sbr_constants
+    vA = M.Λ ./ (K.Sk .* (1 .- f)) .^ 2 .* ρR  # A⁻¹ρR A⁻¹ for Y₀[ρR] = E0 A⁻¹ρR A⁻¹ (SPEC §6)
+    vV = M.C2V * ρR
+    profile = @. -ℓ * (vA + vV)
+    return (; Γ=sum(profile), Γ_A=-dot(ℓ, vA), Γ_V=-dot(ℓ, vV), E0, profile, ρR, ℓ)
 end
 
 compute_gamma(kernel::dDimModeCouplingKernel, f::AbstractVector; kwargs...) =
     compute_gamma(BipolarMCTKernel(kernel), f; kwargs...)
+
+# ---------------------------------------------------------------------------
+# M-component Γ = Γ_dir + Γ_mix (SPEC §6): the O(q) and O(q²) parts of Y_q, with the
+# kernel machinery of BipolarKernel.jl.
+# ---------------------------------------------------------------------------
+
+function _cy1(k, p, ℓ)                                   # §6 y₁: B1, B2, B3 → (P, P, F)
+    Ka, Kp = _invariants(k, p, ℓ)
+    return (-k * Ka / 2, Ka * Kp^2 / (2k * p), Kp^3 / (2k * p))
+end
+function _cy11(k, p, ℓ)                                  # §6 y₁⁽¹⁾
+    Ka, Kp, _, G = _invariants(k, p, ℓ)
+    return (G / 2, Ka * Kp / 2, Kp^2 / 2)
+end
+function _cY2(k, p, ℓ)                                   # §6 𝒴₂, blocks (Q, P, P, P, F, F, F)
+    Ka, Kp, Pa, G = _invariants(k, p, ℓ)
+    return (-Ka^2 / (2k^2) - ℓ^2 / 4,                    # Q∘X
+            -Ka * Kp / (2k^2) + (2Ka - Pa) / 4,          # P∘(Xc) + Pᵀ∘(cX)
+            -G / 4,                                      # P∘(Xc′) + Pᵀ∘(c′X)
+            Ka * Kp / 8,                                 # P∘(X∇²c) + Pᵀ∘(∇²c X)
+            -Kp^2 / (2k^2) + 3Kp / 2 - (k^2 + 2Kp + p^2) / 4,   # F∘(cXc)
+            Kp^2 / 8,                                    # F∘(∇²c X c + c X ∇²c)
+            -Kp^2 / 4)                                   # F∘(c′Xc′)
+end
+
+_jy1(X, c, c1, Lc) = (X * c, c * X, c1 * X, X * c1, c1 * X * c .- c * X * c1)
+_ay1(L, J) = L[1] .* J[1] .- L[1]' .* J[2] .+     # B1
+             L[2]' .* J[3] .- L[2] .* J[4] .+     # B2
+             L[3] .* J[5]                         # B3
+_jY2(X, c, c1, Lc) = (X, X * c, c * X, X * c1, c1 * X, X * Lc, Lc * X, c * X * c,
+                      Lc * X * c .+ c * X * Lc, c1 * X * c1)
+_aY2(L, J) = L[1] .* J[1] .+ L[2] .* J[2] .+ L[2]' .* J[3] .+ L[3] .* J[4] .+ L[3]' .* J[5] .+
+             L[4] .* J[6] .+ L[4]' .* J[7] .+ L[5] .* J[8] .+ L[6] .* J[9] .+ L[7] .* J[10]
+
+const _OP_y1  = (coef=_cy1,  kinds=(:P, :P, :F), jdata=_jy1, asm=_ay1)
+const _OP_y11 = (coef=_cy11, kinds=(:P, :P, :F), jdata=_jy1, asm=_ay1)
+const _OP_Y2  = (coef=_cY2,  kinds=(:Q, :P, :P, :P, :F, :F, :F), jdata=_jY2, asm=_aY2)
+
+"y₁[X] of SPEC §6."
+sbr_y1(st::MixtureState, X) = _apply(st, _OP_y1, _lsums(st.k, _OP_y1, st.c, st.F), X)
+"y₁⁽¹⁾[X] of SPEC §6."
+sbr_y11(st::MixtureState, X) = _apply(st, _OP_y11, _lsums(st.k, _OP_y11, st.c, st.F), X)
+"𝒴₂[X] of SPEC §6."
+sbr_Y2(st::MixtureState, X) = _apply(st, _OP_Y2, _lsums(st.k, _OP_Y2, st.c, st.F), X)
+
+"""
+    compute_gamma(st::MixtureState, ev=critical_eigenvectors(st); gmres_rtol=1e-12)
+        -> (; Γ, Γ_dir, Γ_mix, Φ, Ψ, gmres)
+
+`M`-species `Γ = Γ_dir + Γ_mix` of SPEC §6 (units of the grid length squared), minus the `q²`
+coefficient of the critical eigenvalue of `C_q[X] = A(k₊) Y_q[X] A(k₋)`. `Γ_dir` is the
+first-order term, as the one-component method (`Γ_dir` = its `Γ` at `M = 1`); `Γ_mix` is the
+second-order coupling through the `O(q)` part of `C_q`, antisymmetric in species: `Φ` and `Ψ`
+are the source and solution of `Ψ - A Y₀⁽¹⁾[Ψ] A = Φ` (§6 steps 5–6, GMRES; `gmres` holds its
+stats). For `M = 1`, `Φ = Ψ = 0` and `Γ_mix = 0`. `ev` are the normalised critical
+eigenvectors ([`critical_eigenvectors`](@ref)).
+"""
+function compute_gamma(st::MixtureState, ev=critical_eigenvectors(st); gmres_rtol=1e-12)
+    (; A, Ainv, A1, LA) = st
+    Nk, M = length(st.k), length(st.x)
+    H, Ĥ = ev.H, ev.Ĥ
+
+    # Γ_dir, §6 steps 1–4
+    Y0H = [Ainv[i] * H[i] * Ainv[i] for i in 1:Nk]
+    y1H = sbr_y1(st, H)
+    Y2H = sbr_Y2(st, H)
+    C2  = [A[i] * Y2H[i] * A[i] + (LA[i] * Y0H[i] * A[i] + A[i] * Y0H[i] * LA[i]) / 8 -
+           A1[i] * Y0H[i] * A1[i] / 4 + (A1[i] * y1H[i] * A[i] - A[i] * y1H[i] * A1[i]) / 2
+           for i in 1:Nk]
+    Γ_dir = -_ip(st, Ĥ, C2) / 3
+
+    # Γ_mix, §6 steps 5–7: Ψ - A Y₀⁽¹⁾[Ψ] A = Φ
+    Φ = [(A1[i] * Ainv[i] * H[i] - H[i] * Ainv[i] * A1[i]) / 2 + A[i] * y1H[i] * A[i] for i in 1:Nk]
+    b = _pack(Φ)
+    op(v) = v .- _pack([A[i] * Y * A[i] for (i, Y) in enumerate(sbr_Y01(st, _unpack(v, M)))])
+    v, gmres = Krylov.gmres(_LinOp(op, length(b)), b; atol=0.0, rtol=gmres_rtol, itmax=length(b))
+    norm(b) > 0 && !gmres.solved && @warn "compute_sbr_constants: GMRES did not converge" gmres
+    Ψ     = _unpack(v, M)
+    Y01Ψ  = sbr_Y01(st, Ψ)
+    y11Ψ  = sbr_y11(st, Ψ)
+    Γ_mix = -_ip(st, Ĥ, [(A1[i] * Y01Ψ[i] * A[i] - A[i] * Y01Ψ[i] * A1[i]) / 2 + A[i] * y11Ψ[i] * A[i]
+                         for i in 1:Nk]) / 3
+
+    return (; Γ=Γ_dir + Γ_mix, Γ_dir, Γ_mix, Φ, Ψ, gmres)
+end
 
 # ---------------------------------------------------------------------------
 # Glass-side sweeps.
