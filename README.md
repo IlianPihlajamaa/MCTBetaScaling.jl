@@ -15,7 +15,20 @@ The beta-scaling model is implemented to make it easier to find critical exponen
 
 $$\sigma - \delta t + \lambda (g(t))^2 = \partial_t∫g(t-\tau)g(\tau)d\tau.$$
 
-Here, $\sigma$ is the distance from the critical point, $\lambda$ is the relevant eigenvalue of the stability matrix. $g(t)$ describes the deviation of the order parameter from the plateau. $\delta$ is an optional hopping parameter, defaulting to 0 if not specified. Each of the parameters have to be floating point numbers.
+Here, $\sigma$ is the distance from the critical point, $\lambda$ is the relevant eigenvalue of the stability matrix. $g(t)$ describes the deviation of the order parameter from the plateau. $\delta$ is an optional hopping parameter, defaulting to 0 if not specified. Each of the parameters have to be floating point numbers.  
+
+### Installation
+
+The package is not registered. This means you need to add it from this github repository directly.
+
+```julia
+import Pkg
+Pkg.activate(".") # activate current folder as virtual environment
+Pkg.add("ModeCouplingTheory") # dependency
+Pkg.add("Plots") # plotting
+Pkg.add(url="https://github.com/IlianPihlajamaa/MCTBetaScaling.jl")
+```
+
 
 ### Example
 In order to solve the beta-scaling equation, we have to specify the parameters defining the equation and a time-scale `t0` that shifts the results.

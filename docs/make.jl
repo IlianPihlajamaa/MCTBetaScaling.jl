@@ -6,10 +6,10 @@ makedocs(
     format = Documenter.HTML(),
     modules = [MCTBetaScaling],
     pages = [
-        "index.md",
-        "lambda.md",
-        "sbr_constants_mixtures.md",
-        "API.md"
+        "Home" => "index.md",
+        "λ" => "lambda.md",
+        "Mixtures" => "sbr_constants_mixtures.md",
+        "API" => "API.md",
     ]
 )
 
